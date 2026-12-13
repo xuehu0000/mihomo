@@ -1,5 +1,5 @@
 diff --git a/adapter/outbound/hysteria2.go b/adapter/outbound/hysteria2.go
-index 4731611f..437bc005 100644
+index 4731611f..62066aff 100644
 --- a/adapter/outbound/hysteria2.go
 +++ b/adapter/outbound/hysteria2.go
 @@ -38,6 +38,7 @@ type Hysteria2 struct {
@@ -10,20 +10,20 @@ index 4731611f..437bc005 100644
  	Name              string     `proxy:"name"`
  	Server            string     `proxy:"server"`
  	Port              int        `proxy:"port,omitempty"`
-@@ -204,6 +205,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
- 		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
- 		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
+@@ -315,6 +316,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+ 	if err != nil {
+ 		return nil, err
  	}
-+	option.Hysteria2PMTUDOption.applyToQUICConfig(quicConfig)
++	option.Hysteria2PMTUDOption.applyToQUICConfig(quicConfig) // fork hack, see hysteria2_pmtud_hack.go
+ 	outbound.client = client
  
- 	clientOptions := hysteria2.ClientOptions{
- 		Context:            context.TODO(),
+ 	return outbound, nil
 diff --git a/adapter/outbound/hysteria2_pmtud_hack.go b/adapter/outbound/hysteria2_pmtud_hack.go
 new file mode 100644
-index 00000000..a986d3c5
+index 00000000..3029d50a
 --- /dev/null
 +++ b/adapter/outbound/hysteria2_pmtud_hack.go
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,34 @@
 +package outbound
 +
 +import (
@@ -40,6 +40,13 @@ index 00000000..a986d3c5
 +// Kept in a separate file with only two one-line hooks in hysteria2.go
 +// (the embedded option struct and the apply call in NewHysteria2) so
 +// that merging upstream changes stays conflict-free.
++//
++// The apply call must run AFTER hysteria2.NewClient: sing-quic's
++// NewClient unconditionally overwrites DisablePathMTUDiscovery based
++// on GOOS (enabled on linux/windows/android/darwin), stomping any
++// value set beforehand. The client keeps the same *quic.Config
++// pointer and reads it at dial time, so re-applying after
++// construction sticks.
 +type Hysteria2PMTUDOption struct {
 +	DisableMTUDiscovery bool `proxy:"disable-mtu-discovery,omitempty"`
 +	InitialPacketSize   int  `proxy:"initial-packet-size,omitempty"`
@@ -53,14 +60,16 @@ index 00000000..a986d3c5
 +}
 diff --git a/adapter/outbound/hysteria2_pmtud_hack_test.go b/adapter/outbound/hysteria2_pmtud_hack_test.go
 new file mode 100644
-index 00000000..dfeca8d5
+index 00000000..818b2264
 --- /dev/null
 +++ b/adapter/outbound/hysteria2_pmtud_hack_test.go
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,79 @@
 +package outbound
 +
 +import (
++	"reflect"
 +	"testing"
++	"unsafe"
 +
 +	"github.com/metacubex/mihomo/common/structure"
 +	"github.com/metacubex/quic-go"
@@ -96,4 +105,41 @@ index 00000000..dfeca8d5
 +	if cfg.InitialPacketSize != 1300 {
 +		t.Fatalf("cfg.InitialPacketSize = %d, want 1300", cfg.InitialPacketSize)
 +	}
++}
++
++// Regression test: sing-quic's NewClient overwrites
++// DisablePathMTUDiscovery based on GOOS, so the hack must re-apply
++// after construction. Verify the config the client actually holds
++// (read at dial time) carries our values.
++func TestHysteria2PMTUDSurvivesNewClient(t *testing.T) {
++	option := Hysteria2Option{
++		Name:     "hy2",
++		Server:   "127.0.0.1",
++		Port:     443,
++		Password: "secret",
++		Hysteria2PMTUDOption: Hysteria2PMTUDOption{
++			DisableMTUDiscovery: true,
++			InitialPacketSize:   1300,
++		},
++	}
++	outbound, err := NewHysteria2(option)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cfg := clientQUICConfig(t, outbound)
++	if !cfg.DisablePathMTUDiscovery {
++		t.Fatal("DisablePathMTUDiscovery stomped by sing-quic NewClient")
++	}
++	if cfg.InitialPacketSize != 1300 {
++		t.Fatalf("cfg.InitialPacketSize = %d, want 1300", cfg.InitialPacketSize)
++	}
++}
++
++func clientQUICConfig(t *testing.T, outbound *Hysteria2) *quic.Config {
++	t.Helper()
++	v := reflect.ValueOf(outbound.client).Elem().FieldByName("quicConfig")
++	if !v.IsValid() {
++		t.Skip("sing-quic Client has no quicConfig field; update hack")
++	}
++	return reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem().Interface().(*quic.Config)
 +}
