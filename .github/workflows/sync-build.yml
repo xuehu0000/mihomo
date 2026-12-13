@@ -1,13 +1,24 @@
-name: Sync upstream release and build with TUN keepalive hack
+name: Sync upstream release and build with fork hacks
 
 # Watches MetaCubeX/mihomo for new releases. When a new upstream tag appears,
-# applies patches/tun-keepalive-hack.patch on top of it, builds linux/amd64-v3,
-# pushes the result to the tun-keepalive-hack branch and publishes a release
-# named "<upstream-tag>-tun-ka" with the binary attached.
+# applies every patch in patches/ on top of it (TUN keepalive hack, hy2 PMTU
+# hack), builds linux/amd64-v3, pushes the result to the fork-hacks branch
+# and publishes a release named "<upstream-tag>-hack" with the binary attached.
+#
+# Also runs when patches or this workflow change on main, so hack updates
+# rebuild the current latest upstream release without waiting for the next
+# upstream release. If the release for the current tag already exists, the
+# run skips; delete that release first to force a rebuild of the same tag.
 
 on:
   schedule:
     - cron: '0 3 * * *' # daily
+  push:
+    branches:
+      - main
+    paths:
+      - 'patches/**'
+      - '.github/workflows/sync-build.yml'
   workflow_dispatch:
     inputs:
       tag:
@@ -22,7 +33,7 @@ jobs:
   sync-and-build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout fork default branch (workflow + patch live here)
+      - name: Checkout fork default branch (workflow + patches live here)
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -47,7 +58,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          REL="${{ steps.tag.outputs.tag }}-tun-ka"
+          REL="${{ steps.tag.outputs.tag }}-hack"
           if gh release view "$REL" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             echo "already=true" >> "$GITHUB_OUTPUT"
             echo "Release $REL already exists, nothing to do."
@@ -55,20 +66,23 @@ jobs:
             echo "already=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Prepare source (upstream tag + hack)
+      - name: Prepare source (upstream tag + hacks)
         if: steps.check.outputs.already == 'false'
         run: |
           TAG="${{ steps.tag.outputs.tag }}"
           git fetch https://github.com/MetaCubeX/mihomo.git --tags --force
           git rev-parse "$TAG" >/dev/null 2>&1 || { echo "::error::tag $TAG not found upstream"; exit 1; }
-          cp patches/tun-keepalive-hack.patch /tmp/hack.patch
-          git checkout -B tun-keepalive-hack "$TAG"
-          git apply --check /tmp/hack.patch || {
-            echo "::error::hack patch does not apply cleanly to $TAG - manual intervention needed"
-            exit 1
-          }
-          git apply /tmp/hack.patch
-          echo "Hack applied on top of $TAG"
+          cp -r patches /tmp/patches
+          git checkout -B fork-hacks "$TAG"
+          for p in /tmp/patches/*.patch; do
+            echo "Applying $p"
+            git apply --check "$p" || {
+              echo "::error::patch $p does not apply cleanly to $TAG - manual intervention needed"
+              exit 1
+            }
+            git apply "$p"
+          done
+          echo "All hack patches applied on top of $TAG"
 
       - name: Set up Go
         if: steps.check.outputs.already == 'false'
@@ -86,21 +100,24 @@ jobs:
           BUILDTIME=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
           GOOS=linux GOARCH=amd64 GOAMD64=v3 CGO_ENABLED=0 \
             go build -tags "with_gvisor" -trimpath \
-              -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=${TAG}-tun-ka' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}' -w -s -buildid=" \
+              -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=${TAG}-hack' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}' -w -s -buildid=" \
               -o mihomo .
           gzip -k mihomo
           ls -la mihomo.gz
           ./mihomo -v
 
-      - name: Commit hack and push branch
+      - name: Commit hacks and push branch
         if: steps.check.outputs.already == 'false'
         run: |
           TAG="${{ steps.tag.outputs.tag }}"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add listener/sing_tun/dns.go
-          git commit -m "Apply TUN keepalive hack on top of ${TAG}" || echo "nothing to commit"
-          git push origin tun-keepalive-hack --force
+          git add listener/sing_tun/dns.go \
+            adapter/outbound/hysteria2.go \
+            adapter/outbound/hysteria2_pmtud_hack.go \
+            adapter/outbound/hysteria2_pmtud_hack_test.go
+          git commit -m "Apply fork hacks on top of ${TAG}" || echo "nothing to commit"
+          git push origin fork-hacks --force
 
       - name: Create release
         if: steps.check.outputs.already == 'false'
@@ -108,23 +125,23 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ steps.tag.outputs.tag }}"
-          REL="${TAG}-tun-ka"
-          gh release create "$REL" mihomo.gz \
-            --repo "${{ github.repository }}" \
-            --title "mihomo ${TAG} with TUN keepalive hack" \
-            --notes "Built from upstream \`${TAG}\` + TUN keepalive hack (v2).
+          REL="${TAG}-hack"
+          sed -e "s/__TAG__/${TAG}/g" -e "s/__REL__/${REL}/g" > /tmp/release-notes.md <<'EOF'
+          Built from upstream `__TAG__` + fork hacks (TUN keepalive, hy2 PMTU).
 
-          ## Problem
+          ## TUN keepalive hack
+
+          ### Problem
 
           In TUN system-stack mode, mihomo terminates every client TCP connection locally. Upstream ignores the keepalive config on this inbound path, so Go's hardcoded default applies: a probe every 15s on **every** idle connection.
 
           When mihomo runs as a transparent gateway (router/box), those probes go to LAN clients. Phones must wake their radio to ACK each one, which keeps them from deep sleep and causes heavy background battery drain, even though no proxy runs on the phone itself.
 
-          ## Change
+          ### Change
 
           TUN inbound TCP connections get their own fixed keepalive (Idle=7200s, Interval=75s, Count=9, i.e. the classic RFC 1122 / Linux defaults). It is independent of the global keepalive settings. **Outbound connections are untouched.**
 
-          ## Why these values
+          ### Why these values
 
           The two sides of the proxy need keepalive for different reasons:
 
@@ -133,8 +150,24 @@ jobs:
 
           Apps that need low-latency long-lived connections (push, IM) already run their own application-level heartbeats end to end, so they don't rely on TCP keepalive.
 
+          ## Hysteria2 PMTU hack
+
+          Upstream mihomo does not expose QUIC Path MTU Discovery controls for hysteria2 (hysteria v1 has `disable-mtu-discovery`, sing-box has `disable_path_mtu_discovery`). When hy2 runs over a path that cannot carry large packets (e.g. udp2raw, whose raw socket cannot fragment), QUIC PMTUD probes grow packets past the path limit and they fragment or fail to send.
+
+          This adds two node options, mirroring hysteria v1 naming:
+
+          - `disable-mtu-discovery: true` - disable QUIC PMTUD; packet size stays at the initial size
+          - `initial-packet-size: 1300` - optional; set that fixed packet size
+
+          Implementation is isolated in `adapter/outbound/hysteria2_pmtud_hack.go` with two one-line hooks in `hysteria2.go`, to keep upstream merges conflict-free.
+
           ## Build
 
-          - Binary: \`mihomo.gz\` (linux/amd64, x86-64-v3, \`with_gvisor\` tags)
-          - Version string: \`${REL}\`
-          - Source branch: \`tun-keepalive-hack\`"
+          - Binary: `mihomo.gz` (linux/amd64, x86-64-v3, `with_gvisor` tags)
+          - Version string: `__REL__`
+          - Source branch: `fork-hacks`
+          EOF
+          gh release create "$REL" mihomo.gz \
+            --repo "${{ github.repository }}" \
+            --title "mihomo ${TAG} with fork hacks" \
+            --notes-file /tmp/release-notes.md
