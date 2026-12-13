@@ -38,6 +38,7 @@ type Hysteria2 struct {
 
 type Hysteria2Option struct {
 	BasicOption
+	Hysteria2PMTUDOption
 	Name              string     `proxy:"name"`
 	Server            string     `proxy:"server"`
 	Port              int        `proxy:"port,omitempty"`
@@ -315,6 +316,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 	if err != nil {
 		return nil, err
 	}
+	option.Hysteria2PMTUDOption.applyToQUICConfig(quicConfig) // fork hack, see hysteria2_pmtud_hack.go
 	outbound.client = client
 
 	return outbound, nil
