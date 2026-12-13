@@ -1,0 +1,99 @@
+diff --git a/adapter/outbound/hysteria2.go b/adapter/outbound/hysteria2.go
+index 4731611f..437bc005 100644
+--- a/adapter/outbound/hysteria2.go
++++ b/adapter/outbound/hysteria2.go
+@@ -38,6 +38,7 @@ type Hysteria2 struct {
+ 
+ type Hysteria2Option struct {
+ 	BasicOption
++	Hysteria2PMTUDOption
+ 	Name              string     `proxy:"name"`
+ 	Server            string     `proxy:"server"`
+ 	Port              int        `proxy:"port,omitempty"`
+@@ -204,6 +205,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+ 		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
+ 		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
+ 	}
++	option.Hysteria2PMTUDOption.applyToQUICConfig(quicConfig)
+ 
+ 	clientOptions := hysteria2.ClientOptions{
+ 		Context:            context.TODO(),
+diff --git a/adapter/outbound/hysteria2_pmtud_hack.go b/adapter/outbound/hysteria2_pmtud_hack.go
+new file mode 100644
+index 00000000..a986d3c5
+--- /dev/null
++++ b/adapter/outbound/hysteria2_pmtud_hack.go
+@@ -0,0 +1,27 @@
++package outbound
++
++import (
++	"github.com/metacubex/quic-go"
++)
++
++// Fork-local hack: expose QUIC Path MTU Discovery controls for Hysteria2.
++//
++// Upstream mihomo does not expose these for hysteria2 (hysteria v1 has
++// disable-mtu-discovery, sing-box has disable_path_mtu_discovery).
++// Needed when the path cannot carry large QUIC packets, e.g. hy2 over
++// udp2raw, where oversized inner packets fragment or fail to send.
++//
++// Kept in a separate file with only two one-line hooks in hysteria2.go
++// (the embedded option struct and the apply call in NewHysteria2) so
++// that merging upstream changes stays conflict-free.
++type Hysteria2PMTUDOption struct {
++	DisableMTUDiscovery bool `proxy:"disable-mtu-discovery,omitempty"`
++	InitialPacketSize   int  `proxy:"initial-packet-size,omitempty"`
++}
++
++func (o Hysteria2PMTUDOption) applyToQUICConfig(cfg *quic.Config) {
++	cfg.DisablePathMTUDiscovery = o.DisableMTUDiscovery
++	if o.InitialPacketSize > 0 {
++		cfg.InitialPacketSize = uint16(o.InitialPacketSize)
++	}
++}
+diff --git a/adapter/outbound/hysteria2_pmtud_hack_test.go b/adapter/outbound/hysteria2_pmtud_hack_test.go
+new file mode 100644
+index 00000000..dfeca8d5
+--- /dev/null
++++ b/adapter/outbound/hysteria2_pmtud_hack_test.go
+@@ -0,0 +1,40 @@
++package outbound
++
++import (
++	"testing"
++
++	"github.com/metacubex/mihomo/common/structure"
++	"github.com/metacubex/quic-go"
++)
++
++func TestHysteria2PMTUDOptionDecode(t *testing.T) {
++	decoder := structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer})
++	option := &Hysteria2Option{}
++	err := decoder.Decode(map[string]any{
++		"name":                  "hy2",
++		"type":                  "hysteria2",
++		"server":                "127.0.0.1",
++		"port":                  443,
++		"password":              "secret",
++		"disable-mtu-discovery": true,
++		"initial-packet-size":   1300,
++	}, option)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !option.DisableMTUDiscovery {
++		t.Fatal("DisableMTUDiscovery not decoded")
++	}
++	if option.InitialPacketSize != 1300 {
++		t.Fatalf("InitialPacketSize = %d, want 1300", option.InitialPacketSize)
++	}
++
++	cfg := &quic.Config{}
++	option.Hysteria2PMTUDOption.applyToQUICConfig(cfg)
++	if !cfg.DisablePathMTUDiscovery {
++		t.Fatal("DisablePathMTUDiscovery not applied to quic.Config")
++	}
++	if cfg.InitialPacketSize != 1300 {
++		t.Fatalf("cfg.InitialPacketSize = %d, want 1300", cfg.InitialPacketSize)
++	}
++}
