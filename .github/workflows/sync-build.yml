@@ -2,13 +2,20 @@ name: Sync upstream release and build with fork hacks
 
 # Watches MetaCubeX/mihomo for new releases. When a new upstream tag appears,
 # applies every patch in patches/ on top of it (TUN keepalive hack, hy2 PMTU
-# hack), builds linux/amd64-v3, pushes the result to the fork-hacks branch
-# and publishes a release named "<upstream-tag>-hack" with the binary attached.
+# hack), builds linux/amd64-v3 and publishes a release named
+# "<upstream-tag>-hack" with the binary attached.
+#
+# No source branch is pushed: the default GITHUB_TOKEN cannot push a ref
+# whose diff touches .github/workflows/* (no workflows permission), which
+# broke the old fork-hacks push whenever upstream changed its workflows
+# between tags (v1.19.35 -> v1.19.36). Source is fully reproducible from
+# the upstream tag plus patches/ on main.
 #
 # Also runs when patches or this workflow change on main, so hack updates
 # rebuild the current latest upstream release without waiting for the next
-# upstream release. If the release for the current tag already exists, the
-# run skips; delete that release first to force a rebuild of the same tag.
+# upstream release. Only scheduled runs skip when the release already
+# exists; push and manual runs always rebuild, replacing the same-named
+# release after a successful build (so a failed build keeps the old one).
 
 on:
   schedule:
@@ -34,7 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout fork default branch (workflow + patches live here)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -53,17 +60,19 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Upstream tag: $TAG"
 
-      - name: Skip if already built
+      - name: Skip if already built (scheduled runs only)
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           REL="${{ steps.tag.outputs.tag }}-hack"
-          if gh release view "$REL" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+          if [ "${{ github.event_name }}" = "schedule" ] && \
+             gh release view "$REL" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             echo "already=true" >> "$GITHUB_OUTPUT"
             echo "Release $REL already exists, nothing to do."
           else
             echo "already=false" >> "$GITHUB_OUTPUT"
+            echo "Building $REL (event: ${{ github.event_name }})."
           fi
 
       - name: Prepare source (upstream tag + hacks)
@@ -73,7 +82,7 @@ jobs:
           git fetch https://github.com/MetaCubeX/mihomo.git --tags --force
           git rev-parse "$TAG" >/dev/null 2>&1 || { echo "::error::tag $TAG not found upstream"; exit 1; }
           cp -r patches /tmp/patches
-          git checkout -B fork-hacks "$TAG"
+          git checkout -B build-local "$TAG"
           for p in /tmp/patches/*.patch; do
             echo "Applying $p"
             git apply --check "$p" || {
@@ -86,7 +95,7 @@ jobs:
 
       - name: Set up Go
         if: steps.check.outputs.already == 'false'
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.24'
 
@@ -106,18 +115,6 @@ jobs:
           ls -la mihomo.gz
           ./mihomo -v
 
-      - name: Commit hacks and push branch
-        if: steps.check.outputs.already == 'false'
-        run: |
-          TAG="${{ steps.tag.outputs.tag }}"
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add listener/sing_tun/dns.go \
-            adapter/outbound/hysteria2.go \
-            adapter/outbound/hysteria2_pmtud_hack.go \
-            adapter/outbound/hysteria2_pmtud_hack_test.go
-          git commit -m "Apply fork hacks on top of ${TAG}" || echo "nothing to commit"
-          git push origin fork-hacks --force
 
       - name: Create release
         if: steps.check.outputs.already == 'false'
@@ -165,8 +162,16 @@ jobs:
 
           - Binary: `mihomo.gz` (linux/amd64, x86-64-v3, `with_gvisor` tags)
           - Version string: `__REL__`
-          - Source branch: `fork-hacks`
+          - Source: upstream `__TAG__` + `patches/` from the `main` branch of this fork
           EOF
+          # Replace a same-named release from an earlier build of this tag.
+          # Done here, after the build succeeded, so a failed build never
+          # destroys the previous release. --cleanup-tag also removes the
+          # old tag so the new release tag is recreated cleanly.
+          if gh release view "$REL" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Replacing existing release $REL"
+            gh release delete "$REL" --repo "${{ github.repository }}" --cleanup-tag --yes
+          fi
           gh release create "$REL" mihomo.gz \
             --repo "${{ github.repository }}" \
             --title "mihomo ${TAG} with fork hacks" \
